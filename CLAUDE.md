@@ -11,6 +11,15 @@
 - Support multiple virtualization platforms (VirtualBox, VMware)
 - Provide provisionerless boxes (Chef/Puppet installed separately via plugins)
 
+### Template Inventory
+**29 Packer templates** across 6 OS families:
+- **Ubuntu:** 10 templates (10.04, 12.04, 12.10, 13.04, 13.10 - each in i386 and amd64)
+- **Fedora:** 6 templates (18, 19, 20 - each in i386 and x86_64)
+- **CentOS:** 4 templates (5.10, 6.4 - each in i386 and x86_64)
+- **Debian:** 4 templates (6.0.8, 7.2.0 - each in i386 and amd64)
+- **RHEL:** 4 templates (5.10, 6.4 - each in i386 and x86_64)
+- **FreeBSD:** 1 template (9.1 amd64 only)
+
 ### Historical Context
 - Originally converted from veewee definitions
 - Based on work by Tim Dysinger's basebox project
@@ -90,30 +99,93 @@ bento/
 
 ### 2. Provisioning Scripts (`packer/scripts/`)
 
-**Common Scripts Pattern:**
-1. `update.sh` - System updates (OS-specific)
-2. `networking.sh` - Network configuration (OS-specific)
-3. `sshd.sh` - SSH daemon configuration
-4. `sudoers.sh` - Passwordless sudo setup
-5. `vagrant.sh` - Install Vagrant insecure SSH key
-6. `vmtools.sh` - Install VirtualBox Guest Additions or VMware Tools
-7. `chef.sh` - Install Chef (if not provisionerless)
-8. `cleanup.sh` - Remove unnecessary files (OS-specific)
-9. `minimize.sh` - Zero out free space to reduce box size
+**Directory Structure:**
+```
+scripts/
+├── common/       # 7 scripts - work across all OSes
+├── ubuntu/       # 4 scripts - Ubuntu-specific
+├── debian/       # 4 scripts - Debian-specific
+├── centos/       # 1 script - CentOS-specific
+├── fedora/       # 2 scripts - Fedora-specific (includes shutdown.sh)
+├── freebsd/      # 2 scripts - FreeBSD-specific (includes .csh script)
+├── suse/         # 1 script - SUSE-specific
+└── windows/      # 3 scripts - Windows (legacy .bat files)
+```
+
+**Common Scripts (packer/scripts/common/):**
+1. `sshd.sh` - Adds `UseDNS no` to `/etc/ssh/sshd_config`
+2. `vagrant.sh` - Downloads Vagrant insecure public key from GitHub, sets up `/home/vagrant/.ssh/`
+3. `vmtools.sh` - Detects builder type and installs VirtualBox Guest Additions or VMware Tools
+4. `chef.sh` - Checks `CHEF_VERSION` variable; skips if "provisionerless", otherwise installs Chef
+5. `sudoers.sh` - Base sudoers configuration (rarely used; OS-specific versions more common)
+6. `minimize.sh` - Writes zeros to disk with `dd if=/dev/zero of=/EMPTY bs=1M` to reduce box size
+7. `shutdown.sh` - Generic shutdown script
+
+**OS-Specific Scripts:**
+- `update.sh` - Package updates (apt-get/yum + kernel headers for guest additions)
+- `networking.sh` - Remove udev persistent network rules (prevents NIC naming issues)
+- `cleanup.sh` - Remove unnecessary packages, clean package cache, remove ISOs
+- `sudoers.sh` - Configure passwordless sudo (syntax differs by OS)
 
 **Script Execution Context:**
-- Run with sudo privileges
-- Environment variable `CHEF_VERSION` passed from template
+- Run with sudo privileges via `execute_command` in template
+- Environment variable `CHEF_VERSION` passed from template to all scripts
+- FreeBSD uses C Shell (csh) instead of bash - note `.csh` extension
 - Execute in order defined in template's provisioners section
+
+**Execute Command Patterns:**
+- **Ubuntu/Debian:** `echo 'vagrant' | {{.Vars}} sudo -S -E bash '{{.Path}}'`
+- **CentOS/RHEL/Fedora:** `echo 'vagrant' | {{.Vars}} sudo -S -E bash '{{.Path}}'`
+- **FreeBSD:** `cat '{{.Path}}' | su -` (uses C shell context)
 
 ### 3. HTTP Directory (`packer/http/`)
 
-Contains automated installation configuration files served to VMs during boot:
-- **Ubuntu/Debian**: `preseed.cfg` files for unattended installation
-- **CentOS/Fedora/RHEL**: Kickstart configuration files
-- **FreeBSD**: Installation scripts
+Contains automated installation configuration files served to VMs during boot via Packer's built-in HTTP server.
 
-These files are accessed via `http://{{ .HTTPIP }}:{{ .HTTPPort }}/` in boot commands.
+**14 Configuration Directories:**
+- 6 Ubuntu versions: 10.04, 10.10, 12.04, 12.10, 13.04, 13.10
+- 2 Debian versions: 6.0.8, 7.2.0
+- 2 CentOS versions: 5.10, 6.4
+- 3 Fedora versions: 18, 19, 20
+- 1 FreeBSD version: 9.1
+
+**File Types:**
+
+**Ubuntu/Debian - preseed.cfg:**
+- Debian Installer (d-i) protocol configuration
+- Key settings:
+  - Mirror configuration (uses kernel.org or official mirrors)
+  - Automated partitioning with LVM
+  - User creation (vagrant user, uid 900)
+  - Package selection (openssh-server, build-essential, linux-headers, dkms)
+  - Locale and timezone (en_US.UTF-8, UTC)
+  - Unattended security updates
+- Debian 7.2.0 adds early_command to prevent automatic VirtualBox additions install
+- Preseed format: `d-i {component} {key} {type} {value}`
+
+**CentOS/Fedora/RHEL - ks.cfg:**
+- Kickstart configuration for Red Hat-based systems
+- Key settings:
+  - Installation method (cdrom)
+  - Network configuration (DHCP, bootproto=dhcp)
+  - Root password (encrypted)
+  - Firewall and SELinux configuration
+  - Partition/LVM setup
+  - Package groups (@core, @base, @development)
+  - %post section for user creation and sudo setup
+- More complex LVM configurations in newer versions (CentOS 6.4, Fedora 20)
+
+**FreeBSD - install.sh:**
+- Shell script (#!/bin/sh -x) executed during installation
+- Complex ZFS pool and filesystem setup
+- GPT partition table creation
+- Multiple ZFS datasets with compression (lzjb algorithm)
+- Kernel and distribution extraction from media
+- RC configuration for sshd, dumpdev services
+- ZFS-based swap (2GB zvol)
+- User account creation with proper wheel group permissions
+
+These files are accessed via `http://{{ .HTTPIP }}:{{ .HTTPPort }}/{os}-{version}/` in boot commands.
 
 ### 4. Thor Tasks (`Thorfile`)
 
@@ -240,9 +312,15 @@ Output format: `opscode_{os}-{version}_chef-{chef_version}.box`
 
 ### 2. VM Specifications
 **Standard configurations:**
-- Memory: 384MB (minimal for base boxes)
-- CPUs: 1
-- Disk: 40960MB (40GB)
+- Memory (varies by OS):
+  - **384MB**: Standard Linux boxes (Ubuntu, Debian)
+  - **480MB**: CentOS/RHEL boxes
+  - **512MB**: Fedora 20 boxes
+  - **768MB**: FreeBSD 9.1 (higher due to ZFS filesystem)
+- CPUs: 1 (all boxes)
+- Disk:
+  - **40960MB (40GB)**: Standard for all Linux distributions
+  - **10140MB (~10GB)**: FreeBSD 9.1 (smaller, ZFS-optimized)
 - SSH port: 22
 
 ### 3. Boot Commands
@@ -251,21 +329,68 @@ Output format: `opscode_{os}-{version}_chef-{chef_version}.box`
 - Configure networking and locale during boot
 - Use noninteractive mode
 
+**Boot Command Patterns:**
+
+**Ubuntu/Debian (Preseed):**
+```
+/install/vmlinuz auto preseed/url=http://{{.HTTPIP}}:{{.HTTPPort}}/ubuntu-12.04/preseed.cfg
+```
+- Uses debian-installer (d-i) parameters
+- Includes keyboard, locale, and network configuration in boot command
+- Longer boot command with many inline parameters
+
+**CentOS/Fedora/RHEL (Kickstart):**
+```
+<tab> text ks=http://{{.HTTPIP}}:{{.HTTPPort}}/centos-6.4/ks.cfg
+```
+- Simpler boot command - most config in ks.cfg file
+- Uses `text` mode for non-interactive installation
+- Kickstart file handles all installation parameters
+
+**FreeBSD (Custom Script):**
+```
+Multi-line boot sequence with kernel loading, ZFS setup, network config
+```
+- Most complex boot command (15+ lines)
+- Manual disk setup and ZFS pool configuration
+- Loads kernel modules and sets boot parameters
+
 ### 4. Provisioning Order
-**Critical sequence:**
-1. System updates first
-2. SSH/network configuration
-3. Security setup (sudoers)
-4. Vagrant user setup
-5. VM tools installation
-6. Optional: Chef/configuration management
-7. Cleanup operations
-8. Disk minimization (last step)
+
+**Ubuntu/Debian sequence:**
+1. `update.sh` (OS-specific) - apt-get update/upgrade + kernel headers
+2. `common/sshd.sh` - Add UseDNS no to SSH config
+3. `networking.sh` (OS-specific) - Remove udev persistent net rules
+4. `sudoers.sh` (OS-specific) - Configure passwordless sudo
+5. `common/vagrant.sh` - Install Vagrant insecure SSH key
+6. `common/vmtools.sh` - Install VirtualBox/VMware tools
+7. `common/chef.sh` - Install Chef (if not provisionerless)
+8. `cleanup.sh` (OS-specific) - apt-get autoremove/clean
+9. `common/minimize.sh` - Zero out free space (MUST BE LAST)
+
+**CentOS/RHEL/Fedora sequence:**
+1. `common/sshd.sh` - SSH configuration
+2. `common/vagrant.sh` - Vagrant key
+3. `common/vmtools.sh` - VM tools
+4. `common/chef.sh` - Chef installation
+5. `cleanup.sh` (OS-specific) - yum clean + udev rules
+6. `common/minimize.sh` - Disk minimization (LAST)
+
+**FreeBSD sequence:**
+1. `freebsd/postinstall.csh` - CSH script for FreeBSD setup
+2. `freebsd/cleanup.sh` - Remove ports/updates/backups
+3. `common/minimize.sh` - Disk minimization (LAST)
+
+**CRITICAL:** `minimize.sh` MUST always be the last script executed!
 
 ### 5. ISO Management
 - Use official distribution ISO URLs
-- Always provide SHA1 checksums
+- Checksum types used:
+  - **SHA1**: Most common (Ubuntu, Debian, CentOS, RHEL, Fedora)
+  - **MD5**: FreeBSD 9.1
+  - Always specify `iso_checksum_type` to match
 - ISOs cached in `packer_cache/` (gitignored)
+- Typical ISO sizes: 600MB-4GB depending on distribution
 
 ### 6. Build Artifacts
 - Boxes output to `builds/{provider}/`
@@ -359,9 +484,33 @@ bundle update
 - Use correct ISO for architecture
 
 ### FreeBSD Considerations
-- Different VM configuration (more memory: 512MB vs 384MB)
-- Uses `installscript` instead of preseed/kickstart
-- Package management differs (pkg vs apt/yum)
+FreeBSD has significant differences from Linux boxes:
+
+**VM Configuration:**
+- Memory: 768MB (vs 384-512MB for Linux) - higher due to ZFS requirements
+- Disk: 10140MB (~10GB) vs 40960MB (40GB) for Linux
+- Checksum type: MD5 instead of SHA1
+
+**Installation:**
+- Uses custom shell script (`install.sh`) instead of preseed/kickstart
+- Complex boot sequence (15+ lines) with manual kernel loading
+- ZFS filesystem setup with multiple datasets
+- GPT partition table instead of MBR/LVM
+- Compression enabled on ZFS datasets (lzjb algorithm)
+- ZFS-based swap (2GB zvol)
+
+**Provisioning:**
+- Uses C Shell (csh) scripts: `postinstall.csh` instead of bash
+- Different execute command: `cat '{{.Path}}' | su -`
+- Only 2 OS-specific scripts (postinstall.csh, cleanup.sh) + minimize.sh
+- Package management: `pkg` command vs apt/yum
+- Different user management: `pw` command vs useradd/usermod
+
+**Cleanup Specifics:**
+- Remove `/usr/ports` tree
+- Remove freebsd-update files
+- Remove old kernel backups
+- Remove core dumps and temporary files
 
 ### Windows Considerations
 - Legacy veewee definitions only (Packer support was limited)
@@ -542,11 +691,39 @@ packer build <template>.json
 ## Quick Reference
 
 ### File Locations
-- Packer templates: `packer/*.json`
-- Provisioning scripts: `packer/scripts/{common,os}/`
-- HTTP configs: `packer/http/{os}-{version}/`
+- Packer templates: `packer/*.json` (29 files)
+- Provisioning scripts: `packer/scripts/{common,os}/` (21 scripts total)
+- HTTP configs: `packer/http/{os}-{version}/` (14 directories)
 - Build output: `builds/{provider}/`
 - Thor tasks: `Thorfile`
+
+### Complete Template List
+**Ubuntu (10 templates):**
+- ubuntu-10.04-{i386,amd64}.json
+- ubuntu-12.04-{i386,amd64}.json
+- ubuntu-12.10-{i386,amd64}.json
+- ubuntu-13.04-{i386,amd64}.json
+- ubuntu-13.10-{i386,amd64}.json
+
+**CentOS (4 templates):**
+- centos-5.10-{i386,x86_64}.json
+- centos-6.4-{i386,x86_64}.json
+
+**Debian (4 templates):**
+- debian-6.0.8-{i386,amd64}.json
+- debian-7.2.0-{i386,amd64}.json
+
+**Fedora (6 templates):**
+- fedora-18-{i386,x86_64}.json
+- fedora-19-{i386,x86_64}.json
+- fedora-20-{i386,x86_64}.json
+
+**RHEL (4 templates):**
+- rhel-5.10-{i386,x86_64}.json
+- rhel-6.4-{i386,x86_64}.json
+
+**FreeBSD (1 template):**
+- freebsd-9.1-amd64.json
 
 ### Common Commands
 ```bash
@@ -578,9 +755,57 @@ packer validate packer/ubuntu-14.04-amd64.json
 packer build packer/ubuntu-14.04-amd64.json
 ```
 
+## Important Implementation Details
+
+### Variable Passing
+Templates pass the `chef_version` variable to provisioning scripts:
+```json
+"environment_vars": [ "CHEF_VERSION={{user `chef_version`}}" ]
+```
+This allows `common/chef.sh` to:
+- Skip installation if `CHEF_VERSION="provisionerless"`
+- Install specific version if `CHEF_VERSION="11.4.4"`
+- Install latest if `CHEF_VERSION` is empty/unset
+
+### Builder Types
+Scripts detect provider via `PACKER_BUILDER_TYPE` environment variable:
+- `virtualbox` - Installs VirtualBox Guest Additions
+- `vmware` - Installs VMware Tools
+- Used by `common/vmtools.sh` to determine which tools to install
+
+### Sudoers Configuration Differences
+Each OS has slightly different sudoers syntax:
+
+**Ubuntu:** Uses `%admin` group
+```bash
+echo '%admin ALL=NOPASSWD:ALL' >> /etc/sudoers
+```
+
+**Debian:** Uses `%sudo` group with secure_path
+```bash
+echo '%sudo ALL=NOPASSWD:ALL' >> /etc/sudoers
+sed -i "0,/^Defaults\s\+secure_path\b/s/^Defaults secure_path.*$/Defaults:vagrant !secure_path/" /etc/sudoers
+```
+
+**CentOS/RHEL/Fedora:** Creates `/etc/sudoers.d/vagrant` file or modifies main sudoers
+```bash
+echo 'vagrant ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/vagrant
+chmod 0440 /etc/sudoers.d/vagrant
+```
+
+### Legacy Directories
+**templates/** and **definitions/** directories contain:
+- Older Packer template formats (templates/)
+- Veewee-style definitions with Ruby files (definitions/)
+- Use symlinks to shared scripts (.common/, .centos/, .ubuntu/)
+- Still present for historical reference
+- **Status:** Deprecated - use packer/ directory for active development
+
+The **packer/** directory is the modern, actively maintained location for all templates and scripts.
+
 ---
 
-**Last Updated:** 2025-11-15
-**Repository:** https://github.com/chef/bento (assumed)
+**Last Updated:** 2026-02-09
+**Repository:** https://github.com/chef/bento (or fork)
 **License:** Apache 2.0
 **Maintainer:** Opscode/Chef Software
